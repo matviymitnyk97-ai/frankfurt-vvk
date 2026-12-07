@@ -1,0 +1,176 @@
+name: Frankfurt VVK Kalender
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Abhängigkeiten installieren
+        run: python -m pip install 'requests>=2.32,<3' 'beautifulsoup4>=4.12,<5' 'icalendar>=6,<8'
+      - name: Vorverkaufskalender erzeugen
+        run: |
+          cat > update.py <<'PYTHON'
+          import re, hashlib, sys
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          from urllib.parse import urljoin, urlsplit
+          from pathlib import Path
+          from bs4 import BeautifulSoup
+          import requests
+          
+          BASE = 'https://stores.eintracht.de/tickets/'
+          TZ = ZoneInfo('Europe/Berlin')
+          MONTHS = 'januar februar märz april mai juni juli august september oktober november dezember'.split()
+          DATE = re.compile(r'(?P<day>\d{1,2})\.\s*(?P<month>\d{1,2}\.|'+ '|'.join(MONTHS)+r')\s*(?P<year>20\d{2})?\s*,?\s*(?P<hour>\d{1,2})(?:[.:](?P<minute>\d{2}))?\s*Uhr', re.I)
+          NOW = datetime.now(TZ)
+          
+          def clean(s):
+              return ' '.join(s.split())
+          
+          def dates(s, anchor):
+              for m in DATE.finditer(s):
+                  mon = m['month'].lower().rstrip('.')
+                  mon = int(mon) if mon.isdigit() else MONTHS.index(mon)+1
+                  try:
+                      y = int(m['year']) if m['year'] else min(range(anchor.year-1, anchor.year+2), key=lambda y: abs((datetime(y,mon,int(m['day']),tzinfo=TZ)-anchor).total_seconds()))
+                      yield datetime(y,mon,int(m['day']),int(m['hour']),int(m['minute'] or 0),tzinfo=TZ), m
+                  except ValueError:
+                      continue
+          
+          def fetch(url):
+              r = requests.get(url, timeout=30, headers={'User-Agent':'SGE-VVK personal calendar / 1.0'})
+              r.raise_for_status()
+              return BeautifulSoup(r.content,'html.parser')
+          
+          def event(key, title, start, url, details):
+              return dict(uid=hashlib.sha256(key.encode()).hexdigest()[:32]+'@sge-vvk', title=title, start=start, url=url, details=details)
+          
+          def away(soup, now):
+              events=[]
+              for h in soup.find_all(re.compile(r'^h[1-6]$')):
+                  name=clean(h.get_text(' ',strip=True))
+                  if not re.search(r'[-–]\s*Eintracht Männer$',name,re.I): continue
+                  for parent in h.parents:
+                      if parent.name in ('body','html'): break
+                      matches=[x for x in parent.find_all(re.compile(r'^h[1-6]$')) if re.search(r'[-–]\s*Eintracht Männer$',clean(x.get_text(' ',strip=True)),re.I)]
+                      if len(matches)!=1: break
+                      t=clean(parent.get_text(' ',strip=True))
+                      phase=re.search(r'\bAb\s+([^;]{1,160}?)\s+hier\s+bewerben',t,re.I)
+                      if not phase: continue
+                      ds=list(dates(phase.group(),now))
+                      if not ds: continue
+                      start=ds[0][0]
+                      # Anchor year to the explicitly published match date when available.
+                      matchyears=re.findall(r'\d{1,2}\.\d{1,2}\.(20\d{2})',t)
+                      if matchyears:
+                          matchyear=int(matchyears[-1]); matchmonths=re.findall(r'\d{1,2}\.(\d{1,2})\.20\d{2}',t)
+                          matchmonth=int(matchmonths[-1]); year=matchyear-1 if start.month>matchmonth else matchyear
+                          start=start.replace(year=year)
+                      if start >= now-timedelta(days=1):
+                          opponent=re.split(r'\s*[-–]\s*Eintracht Männer$',name,flags=re.I)[0]
+                          details='Auswärtsbewerbung, nicht garantierter Ticketkauf.'
+                          if len(ds)>1:
+                              end=ds[1][0].replace(year=start.year+(ds[1][0].month<start.month))
+                              details+=' Frist: '+end.strftime('%d.%m.%Y %H:%M')+' Uhr.'
+                          # Match date gives a season-specific identity, independent of sale date.
+                          season=start.year if start.month>=7 else start.year-1
+                          rnd=re.search(r'(\d+)\.\s*Spieltag',t)
+                          key=f'away:{season}:{opponent}:{rnd.group(1) if rnd else "cup"}'
+                          events.append(event(key,'SGE Auswärtsbewerbung: '+opponent,start,BASE,details))
+                      break
+              return events
+          
+          def news_links(soup):
+              out=set()
+              for a in soup.find_all('a',href=True):
+                  url=urljoin(BASE,a['href']); text=clean(a.get_text(' ',strip=True))
+                  if urlsplit(url).hostname!='profis.eintracht.de' or '/news/' not in url: continue
+                  if re.search(r'(Heimtickets|Pokaltickets|Heimspiel\w*|Ticketvorverkauf|Europapokal|Champions.League|Europa.League)',text,re.I) and re.search(r'ticket|verkauf',text,re.I) and not re.search(r'Parktickets|Dauerkarten|Auswärtstickets',text,re.I):
+                      out.add(url.split('?')[0])
+              return sorted(out)
+          
+          def home(soup,url,now):
+              h=soup.find('h1')
+              if not h: return []
+              title=clean(h.get_text(' ',strip=True))
+              if not re.search(r'ticket|verkauf',title,re.I) or re.search(r'Parktickets|Dauerkarten|Auswärtstickets',title,re.I): return []
+              article=soup.find('article') or soup.find('main') or soup
+              # The news detail normally has a published date and paragraphs with explicit sale dates.
+              anchor=now
+              for t in article.find_all('time'):
+                  try: anchor=datetime.fromisoformat(t.get('datetime','')).replace(tzinfo=TZ); break
+                  except ValueError: pass
+              if anchor==now:
+                  pre=clean(article.get_text(' ',strip=True))[:300]
+                  d=re.search(r'\b(\d{2})\.(\d{2})\.(20\d{2})\b',pre)
+                  if d:
+                      try: anchor=datetime(int(d[3]),int(d[2]),int(d[1]),tzinfo=TZ)
+                      except ValueError: pass
+              result={}
+              blocks=[clean(p.get_text(' ',strip=True)) for p in article.find_all(['p','li','h2','h3','h4'])]
+              for block in blocks:
+                  # Segment on sentence endings, not date dots before month names.
+                  for s in re.split(r'(?<=[!?])\s+|(?<=[a-zäöüß])\.\s+(?=[A-ZÄÖÜ])',block):
+                      if not re.search(r'\b(?:ab|startet|beginnt|möglich|statt)\b',s,re.I): continue
+                      phase='Freier Verkauf (falls verfügbar)' if re.search(r'frei(?:e[rmn]?|en)\s+Verkauf',s,re.I) else ('Mitgliedervorverkauf' if re.search(r'Mitglied(?:er|ervorverkauf|erverkauf)',s,re.I) else None)
+                      if not phase: continue
+                      if re.search(r'Dauerkarten|Parktickets|Frauen',s,re.I): continue
+                      found=list(dates(s,anchor))
+                      if not found: continue
+                      # Only take dates explicitly tied to a start; skip deadlines and match dates.
+                      for dt,m in found:
+                          prefix=s[:m.start()]; suffix=s[m.end():]
+                          if re.search(r'\bbis(?:\s+einschließlich)?\s*(?:\w+\s*,?\s*)?$',prefix,re.I): continue
+                          if not (re.search(r'\b(?:ab|am)\s*(?:\w+\s*,?\s*)?$',prefix,re.I) and re.search(r'\b(?:startet|beginnt|statt|möglich|Verkauf|Vorverkauf)\b',s,re.I)): continue
+                          if dt < now-timedelta(days=1): continue
+                          key=url+':'+phase
+                          result.setdefault(key,event(key,'SGE '+phase+': '+title,dt,url,'Offizielle Ticketmeldung; Details und Ticketlimits im verlinkten Artikel.'))
+                          break
+              return list(result.values())
+          
+          def write_calendar(events, path, now):
+              from icalendar import Calendar, Event, Alarm
+              cal=Calendar(); cal.add('prodid','-//SGE VVK privat//DE'); cal.add('version','2.0'); cal.add('x-wr-calname','Eintracht Frankfurt – VVK'); cal.add('x-wr-timezone','Europe/Berlin'); cal.add('refresh-interval',timedelta(hours=1),parameters={'VALUE':'DURATION'}); cal.add('x-published-ttl','PT1H')
+              for e in sorted({e['uid']:e for e in events}.values(),key=lambda x:x['start']):
+                  ev=Event(); ev.add('uid',e['uid']); ev.add('summary',e['title']); ev.add('dtstamp',now.astimezone(timezone.utc)); ev.add('dtstart',e['start'].astimezone(timezone.utc)); ev.add('dtend',(e['start']+timedelta(minutes=15)).astimezone(timezone.utc)); ev.add('description',e['details']+'\n'+e['url']); ev.add('url',e['url']); ev.add('transp','TRANSPARENT')
+                  for minutes in (30,5):
+                      a=Alarm(); a.add('action','DISPLAY'); a.add('description',e['title']); a.add('trigger',timedelta(minutes=-minutes)); ev.add_component(a)
+                  cal.add_component(ev)
+              path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(cal.to_ical())
+          
+          def main():
+              soup=fetch(BASE)
+              if 'Ticket-News' not in soup.get_text(' ',strip=True): raise RuntimeError('Ticket-News nicht gefunden; Seite möglicherweise geändert.')
+              events=away(soup,NOW); links=news_links(soup)
+              for url in links: events.extend(home(fetch(url),url,NOW))
+              if not events: raise RuntimeError('Keine Termine erkannt; bisherige Veröffentlichung bleibt bestehen. Quellen manuell prüfen.')
+              write_calendar(events,Path('public/vvk.ics'),NOW)
+              print(f'{len(events)} Termine erkannt; {len(links)} News geprüft.')
+              Path('public/index.html').write_text('<!doctype html><meta charset="utf-8"><title>SGE VVK</title><h1>Eintracht Frankfurt – VVK</h1><p>Inoffizieller Kalender. Automatische Erkennung ohne Vollständigkeitsgarantie.</p><p><a href="vvk.ics">Kalenderdatei</a></p><p>Stand: '+NOW.strftime('%d.%m.%Y %H:%M')+' Uhr</p><p><a href="'+BASE+'">Offizielle Ticketinfos</a></p>',encoding='utf-8')
+          
+          if __name__=='__main__': main()
+          PYTHON
+          python update.py
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - name: Kalender veröffentlichen
+        id: deployment
+        uses: actions/deploy-pages@v4
